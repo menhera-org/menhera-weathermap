@@ -11,7 +11,7 @@ use crate::{
 
 const FONT_SIZE: f64 = 12.0;
 const RATE_FONT_SIZE: f64 = 11.0;
-const RATE_LABEL_GAP: f64 = 3.0;
+const RATE_LABEL_GAP: f64 = 2.0;
 const TITLE_SIZE: f64 = 20.0;
 const PADDING: f64 = 16.0;
 const DEFAULT_COLOR: &str = "#aaa";
@@ -97,102 +97,68 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
         let dy = second.y - first.y;
         let distance = dx.hypot(dy);
         let normal = (-dy / distance, dx / distance);
-        let label_span = |value: &str| {
-            normal.0.abs() * text_width(value, RATE_FONT_SIZE) + normal.1.abs() * RATE_FONT_SIZE
-        };
-        let links: Vec<_> = links
-            .into_iter()
-            .map(|(name, link)| {
-                let source = &map.node[name];
-                let rates = traffic
-                    .get(&(source.instance(name), link.name.as_str()))
-                    .copied()
-                    .unwrap_or_default();
-                let labels = [
-                    rates.transmit.map(format_rate),
-                    rates.receive.map(format_rate),
-                ];
-                (name, link, rates, labels)
-            })
-            .collect();
-        let link_gap = 2.0
-            * links
-                .iter()
-                .flat_map(|(_, _, _, labels)| labels.iter().flatten())
-                .map(|label| label_span(label) + 2.0 * RATE_LABEL_GAP)
-                .fold(0.0, f64::max);
-        let group_width: f64 = links
-            .iter()
-            .map(|(_, link, _, _)| 4.0 * link.link.stroke_width() + 4.0)
-            .sum::<f64>()
-            + link_gap * (links.len() - 1) as f64;
-        let mut offset = -group_width / 2.0;
-        for (name, link, rates, [transmit, receive]) in links {
+        // Parallel links fan out from the nodes, with a separate meeting point for each pair.
+        let spacing = 2.0 * (RATE_FONT_SIZE + RATE_LABEL_GAP);
+        let mut offset = -spacing * (links.len() - 1) as f64 / 2.0;
+        for (name, link) in links {
             let source = &map.node[name];
-            let destination = &map.node[&link.peer];
+            let peer = &map.node[&link.peer];
+            let rates = traffic
+                .get(&(source.instance(name), link.name.as_str()))
+                .copied()
+                .unwrap_or_default();
+            let middle_x = source.x.midpoint(peer.x) + offset * normal.0;
+            let middle_y = source.y.midpoint(peer.y) + offset * normal.1;
             let width = link.link.stroke_width();
-            offset += width + 1.0;
-            for (label, from, to, rate, value, side) in [
-                ("TX", source, destination, rates.transmit, transmit, -1.0),
-                ("RX", destination, source, rates.receive, receive, 1.0),
-            ] {
-                let (x1, y1, x2, y2) = (from.x, from.y, to.x, to.y);
-                let lane_x = offset * normal.0;
-                let lane_y = offset * normal.1;
+            for (label, from, rate) in [("TX", source, rates.transmit), ("RX", peer, rates.receive)]
+            {
+                let dx = middle_x - from.x;
+                let dy = middle_y - from.y;
+                let length = dx.hypot(dy);
+                let angle = dy.atan2(dx);
+                let degrees = angle.to_degrees();
+                let tail = -length;
+                let head = -(width * 2.0).min(length / 2.0);
+                let wing = -width;
                 let (color, dash) = match rate {
                     Some(rate) => (known_color(map, rate), ""),
                     None => (UNKNOWN_COLOR, r#" stroke-dasharray="4 3""#),
                 };
                 let color = escape(color);
+                let value = rate.map(format_rate);
                 let description = escape(&format!(
                     "{name} · {} · {label} · {}",
                     link.name,
                     value.as_deref().unwrap_or("no data"),
                 ));
-                let middle_x = x1.midpoint(x2) + lane_x;
-                let middle_y = y1.midpoint(y2) + lane_y;
-                // The curves meet at the icons and reach their full spacing at the midpoint.
-                let control_x = (x2 - x1) / 3.0;
-                let control_y = (y2 - y1) / 3.0;
-                let bow_x = lane_x * (4.0 / 3.0);
-                let bow_y = lane_y * (4.0 / 3.0);
-                let ax = x1 + control_x + bow_x;
-                let ay = y1 + control_y + bow_y;
-                let bx = x2 - control_x + bow_x;
-                let by = y2 - control_y + bow_y;
-                let direction_x = (to.x - from.x) / distance;
-                let direction_y = (to.y - from.y) / distance;
-                let length = (width * 2.0).min(distance / 2.0);
-                let tip_x = middle_x + length / 2.0 * direction_x;
-                let tip_y = middle_y + length / 2.0 * direction_y;
-                let base_x = middle_x - length / 2.0 * direction_x;
-                let base_y = middle_y - length / 2.0 * direction_y;
-                let wing_x = normal.0 * width;
-                let wing_y = normal.1 * width;
-                writeln!(body, r#"<g><title>{description}</title><path d="M {x1} {y1} C {ax} {ay} {bx} {by} {x2} {y2}" fill="none" stroke="{color}" stroke-width="{width}" stroke-linecap="round"{dash}/><path d="M {tip_x} {tip_y} L {} {} L {} {} Z" fill="{color}"/>"#,
-                    base_x + wing_x, base_y + wing_y, base_x - wing_x, base_y - wing_y).unwrap();
+                // Local x follows the flow, ending at the shared arrow tip at (0, 0).
+                writeln!(body, r#"<g transform="translate({middle_x} {middle_y}) rotate({degrees})"><title>{description}</title><path d="M {tail} 0 H {head}" fill="none" stroke="{color}" stroke-width="{width}" stroke-linecap="round"{dash}/><path d="M 0 0 L {head} {wing} V {width} Z" fill="{color}"/>"#).unwrap();
                 if let Some(value) = value {
-                    let shift = side * (width + 1.0 + RATE_LABEL_GAP + label_span(&value) / 2.0);
-                    let x = middle_x + shift * normal.0;
-                    let y = middle_y + shift * normal.1;
-                    let half_width = text_width(&value, RATE_FONT_SIZE) / 2.0 + 1.0;
-                    let half_height = RATE_FONT_SIZE / 2.0 + 1.0;
-                    bounds.include(x - half_width, y - half_height);
-                    bounds.include(x + half_width, y + half_height);
-                    writeln!(body, r#"<text x="{x}" y="{y}" text-anchor="middle" dominant-baseline="central" font-size="{RATE_FONT_SIZE}" stroke="white" stroke-width="2" stroke-linejoin="round" paint-order="stroke">{value}</text>"#).unwrap();
+                    let (_, icon_width, icon_height, _) = from.icon.asset();
+                    let half_width = from.size / 2.0;
+                    let half_height = half_width * (icon_height / icon_width);
+                    let icon_edge =
+                        (half_width / angle.cos().abs()).min(half_height / angle.sin().abs());
+                    let start = (tail + icon_edge).min(head);
+                    let space = (head - start - 2.0 * RATE_LABEL_GAP).max(0.0);
+                    let x = start.midpoint(head);
+                    let font_size =
+                        RATE_FONT_SIZE.min(space / (0.65 * value.chars().count() as f64));
+                    let halo = 2.0 * font_size / RATE_FONT_SIZE;
+                    // Prefer left to right, with top to bottom for vertical arrows.
+                    let rotation = if dx < 0.0 || (dx == 0.0 && dy < 0.0) {
+                        180
+                    } else {
+                        0
+                    };
+                    writeln!(body, r#"<text x="{x}" y="0" transform="rotate({rotation} {x} 0)" text-anchor="middle" dominant-baseline="central" font-size="{font_size}" stroke="white" stroke-width="{halo}" stroke-linejoin="round" paint-order="stroke">{value}</text>"#).unwrap();
                 }
                 body.push_str("</g>\n");
-                bounds.include(
-                    x1.min(x2) + lane_x.min(0.0) - width,
-                    y1.min(y2) + lane_y.min(0.0) - width,
-                );
-                bounds.include(
-                    x1.max(x2) + lane_x.max(0.0) + width,
-                    y1.max(y2) + lane_y.max(0.0) + width,
-                );
-                offset += 2.0 * width + 2.0;
+                let margin = width.max(RATE_FONT_SIZE / 2.0 + 1.0);
+                bounds.include(from.x.min(middle_x) - margin, from.y.min(middle_y) - margin);
+                bounds.include(from.x.max(middle_x) + margin, from.y.max(middle_y) + margin);
             }
-            offset += link_gap - (width + 1.0);
+            offset += spacing;
         }
     }
 
