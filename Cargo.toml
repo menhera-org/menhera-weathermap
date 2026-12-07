@@ -5,12 +5,13 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0 OR MPL-2.0"
 readme = "README.md"
-description = "TODO"
+description = "Generate SVG network weathermaps from Prometheus interface counters"
 authors = ["metastable-void <mori@menhera.ad.jp>"]
 repository = "https://github.com/menhera-org/menhera-weathermap"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+minreq = { version = "3.0.0", features = ["https-rustls", "json-using-serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 
