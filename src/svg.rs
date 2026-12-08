@@ -4,9 +4,9 @@ use std::{
 };
 
 use crate::{
-    config::{Icon, LabelPosition, Weathermap},
+    config::{Icon, LabelPosition},
     percent_encode,
-    prometheus::Traffic,
+    weathermap::Snapshot,
 };
 
 const FONT_SIZE: f64 = 12.0;
@@ -14,8 +14,6 @@ const RATE_FONT_SIZE: f64 = 11.0;
 const RATE_LABEL_GAP: f64 = 2.0;
 const TITLE_SIZE: f64 = 20.0;
 const PADDING: f64 = 16.0;
-const DEFAULT_COLOR: &str = "#aaa";
-const UNKNOWN_COLOR: &str = "#737373";
 
 impl Icon {
     fn asset(self) -> (&'static str, f64, f64, &'static [u8]) {
@@ -69,13 +67,13 @@ impl Bounds {
     }
 }
 
-pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
+pub fn render(map: &Snapshot<'_>) -> String {
     let mut body = String::new();
     let mut bounds = Bounds::new();
-    if map.node.is_empty() {
+    if map.nodes.is_empty() {
         bounds.include(0.0, 0.0);
     }
-    let icons: BTreeSet<_> = map.node.values().map(|node| node.icon).collect();
+    let icons: BTreeSet<_> = map.nodes.values().map(|node| node.icon).collect();
     body.push_str("<defs>\n");
     for icon in icons {
         let (id, width, height, bytes) = icon.asset();
@@ -85,14 +83,12 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
     body.push_str("</defs>\n");
 
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for (name, node) in &map.node {
-        for link in &node.link {
-            let endpoints = (name.min(&link.peer), name.max(&link.peer));
-            groups.entry(endpoints).or_default().push((name, link));
-        }
+    for link in &map.links {
+        let endpoints = (link.source.min(link.peer), link.source.max(link.peer));
+        groups.entry(endpoints).or_default().push(link);
     }
     for ((first, second), links) in groups {
-        let (first, second) = (&map.node[first], &map.node[second]);
+        let (first, second) = (&map.nodes[first], &map.nodes[second]);
         let dx = second.x - first.x;
         let dy = second.y - first.y;
         let distance = dx.hypot(dy);
@@ -100,18 +96,14 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
         // Parallel links fan out from the nodes, with a separate meeting point for each pair.
         let spacing = 2.0 * (RATE_FONT_SIZE + RATE_LABEL_GAP);
         let mut offset = -spacing * (links.len() - 1) as f64 / 2.0;
-        for (name, link) in links {
-            let source = &map.node[name];
-            let peer = &map.node[&link.peer];
-            let rates = traffic
-                .get(&(source.instance(name), link.name.as_str()))
-                .copied()
-                .unwrap_or_default();
+        for link in links {
+            let name = link.source;
+            let source = &map.nodes[name];
+            let peer = &map.nodes[link.peer];
             let middle_x = source.x.midpoint(peer.x) + offset * normal.0;
             let middle_y = source.y.midpoint(peer.y) + offset * normal.1;
-            let width = link.link.stroke_width();
-            for (label, from, rate) in [("TX", source, rates.transmit), ("RX", peer, rates.receive)]
-            {
+            let width = link.stroke_width;
+            for (label, from, rate) in [("TX", source, &link.tx), ("RX", peer, &link.rx)] {
                 let dx = middle_x - from.x;
                 let dy = middle_y - from.y;
                 let length = dx.hypot(dy);
@@ -120,16 +112,17 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
                 let tail = -length;
                 let head = -(width * 2.0).min(length / 2.0);
                 let wing = -width;
-                let (color, dash) = match rate {
-                    Some(rate) => (known_color(map, rate), ""),
-                    None => (UNKNOWN_COLOR, r#" stroke-dasharray="4 3""#),
+                let value = rate.label.as_deref();
+                let dash = if value.is_none() {
+                    r#" stroke-dasharray="4 3""#
+                } else {
+                    ""
                 };
-                let color = escape(color);
-                let value = rate.map(format_rate);
+                let color = escape(rate.color);
                 let description = escape(&format!(
                     "{name} · {} · {label} · {}",
                     link.name,
-                    value.as_deref().unwrap_or("no data"),
+                    value.unwrap_or("no data"),
                 ));
                 // Local x follows the flow, ending at the shared arrow tip at (0, 0).
                 writeln!(body, r#"<g transform="translate({middle_x} {middle_y}) rotate({degrees})"><title>{description}</title><path d="M {tail} 0 H {head}" fill="none" stroke="{color}" stroke-width="{width}" stroke-linecap="round"{dash}/><path d="M 0 0 L {head} {wing} V {width} Z" fill="{color}"/>"#).unwrap();
@@ -162,7 +155,7 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
         }
     }
 
-    for (name, node) in &map.node {
+    for node in map.nodes.values() {
         let (id, width, height, _) = node.icon.asset();
         let height = node.size * (height / width);
         let left = node.x - node.size / 2.0;
@@ -178,7 +171,7 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
         )
         .unwrap();
 
-        let label = node.label.as_deref().unwrap_or(name);
+        let label = node.label;
         let (x, y, anchor) = match node.label_position {
             LabelPosition::Top => (node.x, top - 4.0, "middle"),
             LabelPosition::Bottom => (node.x, bottom + FONT_SIZE, "middle"),
@@ -204,11 +197,11 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
     let x = bounds.min_x - PADDING;
     let y = bounds.min_y - PADDING * 2.0 - TITLE_SIZE;
     let width =
-        (bounds.max_x - bounds.min_x).max(text_width(&map.title, TITLE_SIZE)) + PADDING * 2.0;
+        (bounds.max_x - bounds.min_x).max(text_width(map.title, TITLE_SIZE)) + PADDING * 2.0;
     let height = bounds.max_y - y + PADDING;
     let title_x = x + PADDING;
     let title_y = y + PADDING + TITLE_SIZE;
-    let title = escape(&map.title);
+    let title = escape(map.title);
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}" font-family="sans-serif" font-size="{FONT_SIZE}" fill="#202124" role="img" aria-labelledby="map-title">
 <title id="map-title">{title}</title>
@@ -217,42 +210,6 @@ pub fn render(map: &Weathermap, traffic: &Traffic<'_>) -> String {
 {body}</svg>
 "##
     )
-}
-
-fn known_color(map: &Weathermap, rate: f64) -> &str {
-    map.color_scale
-        .iter()
-        .rev()
-        .find(|step| rate >= step.min)
-        .map_or(DEFAULT_COLOR, |step| step.color.as_str())
-}
-
-fn format_rate(rate: f64) -> String {
-    const PREFIXES: [&str; 21] = [
-        "q", "r", "y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z",
-        "Y", "R", "Q",
-    ];
-
-    if rate == 0.0 {
-        return "0bps".into();
-    }
-
-    // Round first so a value just below 1000 can roll over into the next prefix.
-    let scientific = format!("{rate:.2e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap();
-    let exponent: i32 = exponent.parse().unwrap();
-    let group = exponent.div_euclid(3);
-    if !(-10..=10).contains(&group) {
-        return format!("{scientific}bps");
-    }
-    let prefix = PREFIXES[(group + 10) as usize];
-    let digits = mantissa.replace('.', "");
-    let decimal = exponent.rem_euclid(3) as usize + 1;
-    if decimal == digits.len() {
-        format!("{digits}{prefix}bps")
-    } else {
-        format!("{}.{}{prefix}bps", &digits[..decimal], &digits[decimal..])
-    }
 }
 
 fn text_width(text: &str, font_size: f64) -> f64 {
@@ -278,29 +235,4 @@ fn escape(text: &str) -> String {
         }
     }
     escaped
-}
-
-#[cfg(test)]
-mod tests {
-    use super::format_rate;
-
-    #[test]
-    fn formats_si_rates_to_three_significant_digits() {
-        for (rate, expected) in [
-            (0.0, "0bps"),
-            (0.124, "124mbps"),
-            (1.0, "1.00bps"),
-            (9.999, "10.0bps"),
-            (99.99, "100bps"),
-            (999.4, "999bps"),
-            (999.5, "1.00kbps"),
-            (124_000.0, "124kbps"),
-            (999_500.0, "1.00Mbps"),
-            (1_240_000.0, "1.24Mbps"),
-            (12_400_000_000.0, "12.4Gbps"),
-            (1e-100, "1.00e-100bps"),
-        ] {
-            assert_eq!(format_rate(rate), expected);
-        }
-    }
 }

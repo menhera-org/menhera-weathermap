@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +27,8 @@ pub struct Profile {
 pub struct Weathermap {
     pub profile: String,
     pub title: String,
-    pub export_filename: PathBuf,
+    pub export_filename: Option<PathBuf>,
+    pub export_json: Option<PathBuf>,
     #[serde(default)]
     pub color_scale: Vec<ColorStep>,
     pub node: BTreeMap<String, Node>,
@@ -70,7 +71,7 @@ impl Node {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Icon {
     L2sw,
@@ -80,7 +81,7 @@ pub enum Icon {
     L3cloud,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LabelPosition {
     Top,
@@ -98,7 +99,7 @@ pub struct Link {
     pub link: LinkSpeed,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub enum LinkSpeed {
     #[serde(rename = "1G")]
     G1,
@@ -184,7 +185,14 @@ impl Profile {
 }
 
 impl Weathermap {
+    pub fn exports_enabled(&self) -> bool {
+        self.export_filename.is_some() || self.export_json.is_some()
+    }
+
     fn validate(&mut self) -> Result<(), String> {
+        if self.export_filename.is_some() && self.export_filename == self.export_json {
+            return Err("export-filename and export-json need different paths".into());
+        }
         for step in &self.color_scale {
             if !step.min.is_finite() || step.min < 0.0 || step.color.trim().is_empty() {
                 return Err(
